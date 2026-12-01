@@ -1,4 +1,4 @@
-﻿#include "kor/wal.hpp"
+#include "kor/wal.hpp"
 
 #include "kor/exceptions.hpp"
 #include "kor/database_file.hpp"
@@ -519,6 +519,7 @@ void WalLog::open() {
 }
 
 void WalLog::close() {
+    std::lock_guard<std::recursive_mutex> lock(wal_mutex_);
     if (stream_.is_open()) {
         if (!read_only_) {
             stream_.flush();
@@ -529,18 +530,22 @@ void WalLog::close() {
 }
 
 bool WalLog::is_open() const noexcept {
+    std::lock_guard<std::recursive_mutex> lock(wal_mutex_);
     return open_ && stream_.is_open();
 }
 
 std::uint64_t WalLog::next_lsn() const noexcept {
+    std::lock_guard<std::recursive_mutex> lock(wal_mutex_);
     return next_lsn_;
 }
 
 std::uint64_t WalLog::committed_lsn() const noexcept {
+    std::lock_guard<std::recursive_mutex> lock(wal_mutex_);
     return committed_lsn_;
 }
 
 std::optional<CheckpointData> WalLog::read_checkpoint() {
+    std::lock_guard<std::recursive_mutex> lock(wal_mutex_);
     ensure_open();
     if (format_version_ != kCheckpointWalFormatVersion) {
         return std::nullopt;
@@ -570,6 +575,7 @@ std::optional<CheckpointData> WalLog::read_checkpoint() {
 }
 
 WalStats WalLog::stats() const {
+    std::lock_guard<std::recursive_mutex> lock(wal_mutex_);
     WalStats result;
     result.file_size_bytes = std::filesystem::file_size(database_path_);
     result.wal_offset = wal_offset_;
@@ -599,6 +605,7 @@ bool WalLog::compact_checkpoint(const std::vector<std::uint8_t>& checkpoint,
 bool WalLog::publish_checkpoint(const std::vector<std::uint8_t>& checkpoint,
                                 std::uint64_t checkpoint_lsn,
                                 bool require_shrink) {
+    std::lock_guard<std::recursive_mutex> lock(wal_mutex_);
     ensure_open();
     if (read_only_) {
         throw PersistenceError("Cannot publish a checkpoint through a read-only WAL.");
@@ -803,6 +810,7 @@ std::vector<WalRecord> WalLog::replay() {
 }
 
 void WalLog::replay_each(const std::function<void(const WalRecord&)>& visitor) {
+    std::lock_guard<std::recursive_mutex> lock(wal_mutex_);
     ensure_open();
     const auto file_size = read_file_size(stream_);
     const auto available = file_size >= records_offset_ ? file_size - records_offset_ : 0ULL;
@@ -911,6 +919,7 @@ std::uint64_t WalLog::append_record(WalOperationType operation,
                                     const std::string& key,
                                     const Value& value,
                                     std::uint32_t record_format_version) {
+    std::lock_guard<std::recursive_mutex> lock(wal_mutex_);
     ensure_open();
     if (read_only_) {
         throw PersistenceError("Cannot append to a read-only WAL.");

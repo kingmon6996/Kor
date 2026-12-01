@@ -59,3 +59,4 @@ venv/
 Thumbs.db
 
 build_phase1/
+build_check/

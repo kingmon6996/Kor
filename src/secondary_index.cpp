@@ -166,11 +166,11 @@ void SecondaryIndexManager::create(IndexDefinition definition,
     if (projected_bytes > maximum_staged_bytes) {
         throw MemoryLimitExceededError("Secondary-index staging would exceed the configured memory limit.");
     }
-    for (const auto& [key, record] : records.entries()) {
+    records.for_each([&](const std::string& key, const Record& record) {
         if (fields.size() > 1U) {
             const auto values = extract_composite(record.value, fields);
             if (!values.has_value()) {
-                continue;
+                return;
             }
             auto entry_bytes = 48ULL + static_cast<std::uint64_t>(key.size());
             for (const auto& value : *values) {
@@ -181,7 +181,7 @@ void SecondaryIndexManager::create(IndexDefinition definition,
                 throw MemoryLimitExceededError("Secondary-index staging would exceed the configured memory limit.");
             }
             insert_composite_unique_checked(staged, key, *values);
-            continue;
+            return;
         }
         const auto value = extract(record.value, fields.front());
         if (value.has_value()) {
@@ -198,7 +198,7 @@ void SecondaryIndexManager::create(IndexDefinition definition,
             }
             insert_unique_checked(staged, key, *value);
         }
-    }
+    });
     indexes_.emplace(staged.definition.name, std::move(staged));
 }
 
@@ -250,6 +250,8 @@ void SecondaryIndexManager::reconcile(const HashIndex& before,
             index.ordered_entries.clear();
             index.composite_entries.clear();
             index.entry_count = 0;
+            index.columnar_dirty = true;
+            index.columnar_numbers.clear();
         }
     } else {
         for (auto& [name, index] : indexes_) {
@@ -344,6 +346,8 @@ void SecondaryIndexManager::clear_entries() noexcept {
         index.ordered_entries.clear();
         index.composite_entries.clear();
         index.entry_count = 0;
+        index.columnar_dirty = true;
+        index.columnar_numbers.clear();
     }
 }
 
@@ -385,23 +389,35 @@ std::optional<std::vector<std::string>> SecondaryIndexManager::find_equal(const 
     if (!is_supported_scalar(value)) {
         return std::vector<std::string>{};
     }
+    const SecondaryIndex* matched = nullptr;
     for (const auto& [name, index] : indexes_) {
         (void)name;
-        if (index.definition.field != field) {
-            continue;
+        if (index.definition.field == field) {
+            matched = &index;
+            break;
         }
-        if (index.definition.type == SecondaryIndexType::kHash) {
-            const auto found = index.hash_entries.find(value);
-            return found == index.hash_entries.end()
-                       ? std::optional<std::vector<std::string>>(std::vector<std::string>{})
-                       : std::optional<std::vector<std::string>>(std::vector<std::string>(found->second.begin(), found->second.end()));
-        }
-        const auto found = index.ordered_entries.find(value);
-        return found == index.ordered_entries.end()
-                   ? std::optional<std::vector<std::string>>(std::vector<std::string>{})
-                   : std::optional<std::vector<std::string>>(std::vector<std::string>(found->second.begin(), found->second.end()));
     }
-    return std::nullopt;
+    if (matched == nullptr) {
+        const auto by_name = indexes_.find(field);
+        if (by_name != indexes_.end() && definition_fields(by_name->second.definition).size() == 1U) {
+            matched = &by_name->second;
+        }
+    }
+    if (matched == nullptr) {
+        return std::nullopt;
+    }
+    if (matched->definition.type == SecondaryIndexType::kHash) {
+        const auto found = matched->hash_entries.find(value);
+        return found == matched->hash_entries.end()
+                   ? std::optional<std::vector<std::string>>(std::vector<std::string>{})
+                   : std::optional<std::vector<std::string>>(
+                         std::vector<std::string>(found->second.begin(), found->second.end()));
+    }
+    const auto found = matched->ordered_entries.find(value);
+    return found == matched->ordered_entries.end()
+               ? std::optional<std::vector<std::string>>(std::vector<std::string>{})
+               : std::optional<std::vector<std::string>>(
+                     std::vector<std::string>(found->second.begin(), found->second.end()));
 }
 
 std::optional<std::vector<std::string>> SecondaryIndexManager::find_range(
@@ -417,36 +433,48 @@ std::optional<std::vector<std::string>> SecondaryIndexManager::find_range(
             return std::vector<std::string>{};
         }
     }
+    const SecondaryIndex* matched = nullptr;
     for (const auto& [name, index] : indexes_) {
         (void)name;
-        if (index.definition.field != field || index.definition.type != SecondaryIndexType::kOrdered) {
-            continue;
+        if (index.definition.field == field && index.definition.type == SecondaryIndexType::kOrdered) {
+            matched = &index;
+            break;
         }
-        std::set<std::string> result;
-        const auto& anchor = minimum.has_value() ? *minimum : *maximum;
-        auto current = index.ordered_entries.begin();
-        if (minimum.has_value()) {
-            current = include_minimum ? index.ordered_entries.lower_bound(*minimum)
-                                      : index.ordered_entries.upper_bound(*minimum);
-        } else {
-            current = index.ordered_entries.lower_bound(lowest_value_of_type(anchor));
-        }
-        auto finish = index.ordered_entries.end();
-        if (maximum.has_value()) {
-            finish = include_maximum ? index.ordered_entries.upper_bound(*maximum)
-                                     : index.ordered_entries.lower_bound(*maximum);
-        }
-        for (; current != finish; ++current) {
-            if (current->first.data.index() != anchor.data.index()) {
-                break;
-            }
-            if (range_matches(current->first, minimum, maximum, include_minimum, include_maximum)) {
-                result.insert(current->second.begin(), current->second.end());
-            }
-        }
-        return std::vector<std::string>(result.begin(), result.end());
     }
-    return std::nullopt;
+    if (matched == nullptr) {
+        const auto by_name = indexes_.find(field);
+        if (by_name != indexes_.end() &&
+            definition_fields(by_name->second.definition).size() == 1U &&
+            by_name->second.definition.type == SecondaryIndexType::kOrdered) {
+            matched = &by_name->second;
+        }
+    }
+    if (matched == nullptr) {
+        return std::nullopt;
+    }
+    std::set<std::string> result;
+    const auto& anchor = minimum.has_value() ? *minimum : *maximum;
+    auto current = matched->ordered_entries.begin();
+    if (minimum.has_value()) {
+        current = include_minimum ? matched->ordered_entries.lower_bound(*minimum)
+                                  : matched->ordered_entries.upper_bound(*minimum);
+    } else {
+        current = matched->ordered_entries.lower_bound(lowest_value_of_type(anchor));
+    }
+    auto finish = matched->ordered_entries.end();
+    if (maximum.has_value()) {
+        finish = include_maximum ? matched->ordered_entries.upper_bound(*maximum)
+                                 : matched->ordered_entries.lower_bound(*maximum);
+    }
+    for (; current != finish; ++current) {
+        if (current->first.data.index() != anchor.data.index()) {
+            break;
+        }
+        if (range_matches(current->first, minimum, maximum, include_minimum, include_maximum)) {
+            result.insert(current->second.begin(), current->second.end());
+        }
+    }
+    return std::vector<std::string>(result.begin(), result.end());
 }
 
 std::optional<std::vector<std::string>> SecondaryIndexManager::find_composite(
@@ -528,6 +556,77 @@ std::optional<std::vector<std::string>> SecondaryIndexManager::find_composite_ra
     return std::nullopt;
 }
 
+std::optional<std::string> SecondaryIndexManager::resolve_index_field(
+    const std::string& field_or_name) const {
+    for (const auto& [name, index] : indexes_) {
+        (void)name;
+        if (index.definition.field == field_or_name) {
+            return index.definition.field;
+        }
+    }
+    const auto by_name = indexes_.find(field_or_name);
+    if (by_name != indexes_.end() && definition_fields(by_name->second.definition).size() == 1U) {
+        return by_name->second.definition.field;
+    }
+    return std::nullopt;
+}
+
+std::optional<SimdNumericStats> SecondaryIndexManager::try_simd_aggregate(
+    const std::string& field_or_name,
+    const std::optional<double>& minimum,
+    const std::optional<double>& maximum,
+    bool include_minimum,
+    bool include_maximum) const {
+    const SecondaryIndex* matched = nullptr;
+    for (const auto& [name, index] : indexes_) {
+        (void)name;
+        if (index.definition.field == field_or_name &&
+            index.definition.type == SecondaryIndexType::kOrdered) {
+            matched = &index;
+            break;
+        }
+    }
+    if (matched == nullptr) {
+        const auto by_name = indexes_.find(field_or_name);
+        if (by_name != indexes_.end() &&
+            definition_fields(by_name->second.definition).size() == 1U &&
+            by_name->second.definition.type == SecondaryIndexType::kOrdered) {
+            matched = &by_name->second;
+        }
+    }
+    if (matched == nullptr) {
+        return std::nullopt;
+    }
+    if (matched->columnar_dirty) {
+        matched->columnar_numbers.clear();
+        for (const auto& [val, keys] : matched->ordered_entries) {
+            const auto num = value_to_finite_double(val);
+            if (num.has_value()) {
+                for (std::size_t k = 0; k < keys.size(); ++k) {
+                    matched->columnar_numbers.push_back(*num);
+                }
+            } else if (!val.is_bool()) {
+                // Non-numeric ordered index entries present; only return if empty
+            }
+        }
+        matched->columnar_dirty = false;
+    }
+    const auto& data = matched->columnar_numbers;
+    if (!minimum.has_value() && !maximum.has_value()) {
+        return simd_aggregate(data.data(), data.size());
+    }
+    const double lo = minimum.value_or(-std::numeric_limits<double>::infinity());
+    const double hi = maximum.value_or(std::numeric_limits<double>::infinity());
+    const auto indices = simd_filter_range(
+        data.data(), data.size(), lo, hi, include_minimum, include_maximum);
+    std::vector<double> filtered;
+    filtered.reserve(indices.size());
+    for (const auto idx : indices) {
+        filtered.push_back(data[idx]);
+    }
+    return simd_aggregate(filtered.data(), filtered.size());
+}
+
 void SecondaryIndexManager::validate_range_bounds(const std::optional<Value>& minimum,
                                                   const std::optional<Value>& maximum) {
     if (!minimum.has_value() && !maximum.has_value()) {
@@ -573,6 +672,16 @@ bool SecondaryIndexManager::range_matches(const Value& value,
 }
 
 std::optional<Value> SecondaryIndexManager::extract(const Value& record, const std::string& field) {
+    if (is_json_path_field(field) || (record.is_list() && parse_column_index(field).has_value())) {
+        auto extracted = extract_record_field(record, field);
+        if (!extracted.has_value() || extracted->is_null()) {
+            return std::nullopt;
+        }
+        if (!is_supported_scalar(*extracted)) {
+            throw UnsupportedIndexValueError("Indexed fields may contain only strings, booleans, integers, and finite floats.");
+        }
+        return extracted;
+    }
     if (!record.is_map()) {
         return std::nullopt;
     }
@@ -615,6 +724,7 @@ void SecondaryIndexManager::add_entry(SecondaryIndex& index, const std::string& 
         index.hash_entries[value].insert(key);
     } else {
         index.ordered_entries[value].insert(key);
+        index.columnar_dirty = true;
     }
     ++index.entry_count;
 }
@@ -634,6 +744,7 @@ void SecondaryIndexManager::remove_entry(SecondaryIndex& index,
         const auto entry = index.ordered_entries.find(value);
         if (entry != index.ordered_entries.end() && entry->second.erase(key) != 0U) {
             --index.entry_count;
+            index.columnar_dirty = true;
             if (entry->second.empty()) {
                 index.ordered_entries.erase(entry);
             }

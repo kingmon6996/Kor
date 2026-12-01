@@ -15,6 +15,7 @@
 #include "kor/engine.hpp"
 #include "kor/exceptions.hpp"
 #include "kor/memory_tracker.hpp"
+#include "kor/query_engine.hpp"
 #include "kor/storage.hpp"
 #include "kor/transaction.hpp"
 #include "kor/value.hpp"
@@ -173,12 +174,76 @@ void commit_without_gil(kor::Transaction& transaction) {
     transaction.commit();
 }
 
+kor::QueryInstruction py_to_query_instruction(py::handle obj) {
+    if (!py::isinstance<py::dict>(obj)) {
+        throw kor::InvalidConfigurationError("Compiled query AST node must be a dict.");
+    }
+    const auto node = py::reinterpret_borrow<py::dict>(obj);
+    const std::string op = py::cast<std::string>(node["op"]);
+    kor::QueryInstruction inst;
+    if (op == "eq") {
+        inst.op = kor::QueryOpCode::kEq;
+        inst.field = py::cast<std::string>(node["field"]);
+        inst.target_value = py_to_value(node["value"]);
+    } else if (op == "range") {
+        inst.op = kor::QueryOpCode::kRange;
+        inst.field = py::cast<std::string>(node["field"]);
+        if (node.contains("minimum") && !node["minimum"].is_none()) {
+            inst.min_value = py_to_value(node["minimum"]);
+        }
+        if (node.contains("maximum") && !node["maximum"].is_none()) {
+            inst.max_value = py_to_value(node["maximum"]);
+        }
+        if (node.contains("include_minimum")) {
+            inst.include_min = py::cast<bool>(node["include_minimum"]);
+        }
+        if (node.contains("include_maximum")) {
+            inst.include_max = py::cast<bool>(node["include_maximum"]);
+        }
+    } else if (op == "exists") {
+        inst.op = kor::QueryOpCode::kExists;
+        inst.field = py::cast<std::string>(node["field"]);
+        if (node.contains("expected")) {
+            inst.exists_expected = py::cast<bool>(node["expected"]);
+        }
+    } else if (op == "and" || op == "or" || op == "not") {
+        if (op == "and") inst.op = kor::QueryOpCode::kAnd;
+        else if (op == "or") inst.op = kor::QueryOpCode::kOr;
+        else inst.op = kor::QueryOpCode::kNot;
+        const auto children = py::reinterpret_borrow<py::sequence>(node["children"]);
+        inst.children.reserve(children.size());
+        for (const auto child : children) {
+            inst.children.push_back(py_to_query_instruction(child));
+        }
+    } else {
+        throw kor::InvalidConfigurationError("Unsupported query AST opcode: " + op);
+    }
+    return inst;
+}
+
 }  // namespace
 
 PYBIND11_MODULE(_kor, m) {
     m.doc() = "Native Kor engine bindings.";
 
     m.def("native_version", []() { return kor::version(); }, "Return the native Kor version string.");
+    m.def("plan_cache_size", []() { return kor::PlanCache::instance().size(); },
+          "Return the number of compiled query plans cached in C++.");
+    m.def("plan_cache_clear", []() { kor::PlanCache::instance().clear(); },
+          "Clear the C++ compiled query plan cache.");
+    m.def("extract_json_path",
+          [](py::handle value, const std::string& path) -> py::object {
+              const auto native_value = py_to_value(value);
+              std::optional<kor::Value> extracted;
+              {
+                  py::gil_scoped_release release;
+                  extracted = kor::extract_json_path(native_value, path);
+              }
+              return extracted.has_value() ? value_to_py(*extracted) : py::none();
+          },
+          py::arg("value"),
+          py::arg("path"),
+          "Extract a JSONPath from a Kor Value or JSON string.");
     m.def("make_config",
           [](const std::filesystem::path& path,
              const std::string& name,
@@ -866,6 +931,72 @@ PYBIND11_MODULE(_kor, m) {
              py::arg("prefix") = "",
              py::arg("after") = py::none(),
              py::arg("limit") = 100U)
+        .def("query_compiled",
+             [](const kor::Storage& storage,
+                py::handle plan,
+                std::size_t plan_hash,
+                const std::string& prefix,
+                const std::optional<std::string>& after,
+                std::size_t limit) {
+                 const auto instruction = py_to_query_instruction(plan);
+                 kor::ScanPage page;
+                 {
+                     py::gil_scoped_release release;
+                     page = storage.query_compiled(instruction, plan_hash, prefix, after, limit);
+                 }
+                 py::list records;
+                 for (const auto& [key, value] : page.records) {
+                     records.append(py::make_tuple(key, value_to_py(value)));
+                 }
+                 py::dict result;
+                 result["records"] = std::move(records);
+                 result["next_cursor"] = page.next_cursor.has_value()
+                                             ? py::cast(*page.next_cursor)
+                                             : py::none();
+                 result["has_more"] = page.has_more;
+                 return result;
+             },
+             py::arg("plan"),
+             py::arg("plan_hash"),
+             py::arg("prefix") = "",
+             py::arg("after") = py::none(),
+             py::arg("limit") = 100U)
+        .def("aggregate",
+             [](const kor::Storage& storage,
+                const std::string& field,
+                const std::string& op,
+                py::handle filter_plan,
+                std::size_t plan_hash) -> py::object {
+                 std::optional<kor::QueryInstruction> native_filter;
+                 if (!filter_plan.is_none()) {
+                     native_filter = py_to_query_instruction(filter_plan);
+                 }
+                 std::optional<kor::Value> result;
+                 {
+                     py::gil_scoped_release release;
+                     result = storage.aggregate(field, op, native_filter, plan_hash);
+                 }
+                 return result.has_value() ? value_to_py(*result) : py::none();
+             },
+             py::arg("field"),
+             py::arg("op") = "count",
+             py::arg("filter_plan") = py::none(),
+             py::arg("plan_hash") = 0U)
+        .def("extract",
+             [](const kor::Storage& storage,
+                const std::string& key,
+                const std::string& path,
+                const std::string& col) -> py::object {
+                 std::optional<kor::Value> result;
+                 {
+                     py::gil_scoped_release release;
+                     result = storage.extract(key, path, col);
+                 }
+                 return result.has_value() ? value_to_py(*result) : py::none();
+             },
+             py::arg("key"),
+             py::arg("path"),
+             py::arg("col") = "")
         .def("__repr__", [](const kor::Storage&) { return "<kor._kor.Storage>"; });
 
     py::class_<kor::Config>(m, "Config")

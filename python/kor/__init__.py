@@ -1,4 +1,4 @@
-﻿# Copyright 2026 Pravanjan Roy (kingmon6996)
+# Copyright 2026 Pravanjan Roy (kingmon6996)
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -143,7 +143,20 @@ from .async_api import (
     AsyncTransactionContext,
     async_connect,
 )
-from .query import And, Eq, Exists, Filter, KorModel, Not, Or, Range
+from .query import (
+    And,
+    CompiledFilter,
+    Eq,
+    Exists,
+    Filter,
+    KorModel,
+    Not,
+    Or,
+    PlanCache,
+    Range,
+    compile_filter,
+    extract_json_path,
+)
 from .memory import (
     InsufficientSystemMemoryError,
     MemoryUsageWarning,
@@ -208,6 +221,10 @@ __all__ = [
     "And",
     "Or",
     "Not",
+    "CompiledFilter",
+    "PlanCache",
+    "compile_filter",
+    "extract_json_path",
     "InsufficientSystemMemoryError",
     "MemoryUsageWarning",
     "available_memory_bytes",

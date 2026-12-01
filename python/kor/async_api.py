@@ -131,6 +131,9 @@ class AsyncDatabase:
         self._transactions: set[AsyncTransaction] = set()
         self._outcome_unknown = False
         self._writer_lock = asyncio.Lock()
+        self._concurrent_writes = 0
+        self._writes_drained = asyncio.Event()
+        self._writes_drained.set()
         self._close_task: asyncio.Task[None] | None = None
 
     async def _shutdown_executors(self) -> None:
@@ -298,6 +301,8 @@ class AsyncDatabase:
     ) -> _Result:
         self._ensure_open()
         await lock.acquire()
+        if lock is self._writer_lock:
+            await self._writes_drained.wait()
         released = False
         cancelled = False
         worker_future: concurrent.futures.Future[Any] | None = None
@@ -336,6 +341,21 @@ class AsyncDatabase:
     async def _write(self, operation: Callable[[], _Result]) -> _Result:
         return await self._with_lock(self._writer_lock, operation)
 
+    async def _write_concurrent(self, operation: Callable[[], _Result]) -> _Result:
+        """Dispatch single-key writes concurrently across the write pool & 256 C++ shard locks."""
+        self._ensure_open()
+        while self._writer_lock.locked():
+            await self._writer_lock.acquire()
+            self._writer_lock.release()
+        self._concurrent_writes += 1
+        self._writes_drained.clear()
+        try:
+            return await self._dispatch(operation, lane="write")
+        finally:
+            self._concurrent_writes -= 1
+            if self._concurrent_writes == 0:
+                self._writes_drained.set()
+
     def _register_transaction(self, transaction: AsyncTransaction) -> None:
         self._ensure_open()
         with self._state_lock:
@@ -359,7 +379,7 @@ class AsyncDatabase:
         return await self._dispatch(lambda: self._database.get_many(keys), lane="read")
 
     async def set_model(self, key: str, model: KorModel) -> None:
-        await self._write(lambda: self._probe.set_model(key, model))
+        await self._write_concurrent(lambda: self._probe.set_model(key, model))
 
     async def get_model(self, key: str, model_type: type[ModelT]) -> ModelT | None:
         return await self._dispatch(
@@ -390,7 +410,7 @@ class AsyncDatabase:
         )
 
     async def set(self, key: str | None = None, *values: Any, **kwargs: Any) -> None:
-        await self._write(lambda: self._database.set(key, *values, **kwargs))
+        await self._write_concurrent(lambda: self._database.set(key, *values, **kwargs))
 
     async def set_many(self, entries: dict[str, Any]) -> None:
         if not isinstance(entries, dict):
@@ -398,7 +418,7 @@ class AsyncDatabase:
         await self._write(lambda: self._database.set_many(entries))
 
     async def delete(self, key: str) -> None:
-        await self._write(lambda: self._native_storage().erase(key))
+        await self._write_concurrent(lambda: self._native_storage().erase(key))
 
     async def delete_many(self, keys: Any) -> None:
         if isinstance(keys, (str, bytes, bytearray)):
@@ -418,12 +438,22 @@ class AsyncDatabase:
     async def create_index(
         self,
         name: str,
-        field: str,
-        index_type: str = "hash",
+        field: str = "",
+        index_type: str | None = None,
         unique: bool = False,
+        *,
+        col: str | None = None,
+        json_path: str | None = None,
     ) -> None:
         await self._write(
-            lambda: self._native_storage().create_index(name, field, index_type, unique)
+            lambda: self._database.create_index(
+                name,
+                field,
+                index_type,
+                unique,
+                col=col,
+                json_path=json_path,
+            )
         )
 
     async def create_composite_index(
@@ -523,6 +553,29 @@ class AsyncDatabase:
     ) -> dict[str, Any]:
         return await self._dispatch(
             lambda: self._database.scan(prefix=prefix, after=after, limit=limit),
+            lane="read",
+        )
+
+    async def aggregate(
+        self,
+        field: str,
+        op: str = "count",
+        *,
+        filter: Filter | None = None,
+    ) -> int | float | None:
+        return await self._dispatch(
+            lambda: self._database.aggregate(field, op=op, filter=filter),
+            lane="read",
+        )
+
+    async def extract(
+        self,
+        key: str,
+        col: str | None = None,
+        path: str | None = None,
+    ) -> Any:
+        return await self._dispatch(
+            lambda: self._database.extract(key, col=col, path=path),
             lane="read",
         )
 

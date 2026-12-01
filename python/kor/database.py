@@ -1,4 +1,4 @@
-﻿# Copyright 2026 Pravanjan Roy (kingmon6996)
+# Copyright 2026 Pravanjan Roy (kingmon6996)
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -30,7 +30,14 @@ from typing import Any
 from . import _version
 from .observability import add_latency_percentiles, database_identifier, log_event
 from .memory import MemoryUsageWarning, check_memory_budget
-from .query import Filter, KorModel, ModelT
+from .query import (
+    Filter,
+    KorModel,
+    ModelT,
+    compile_filter,
+    extract_json_path,
+    parse_column_index,
+)
 
 _LOGGER = logging.getLogger("kor.database")
 
@@ -1002,7 +1009,17 @@ class Database:
         if self._storage is None:
             self.start()
 
+        compiled = compile_filter(filter)
+
         def run_query() -> dict[str, Any]:
+            if (
+                self._storage is not self
+                and compiled.ast is not None
+                and hasattr(self._storage, "query_compiled")
+            ):
+                return self._storage.query_compiled(
+                    compiled.ast, compiled.plan_hash, prefix, after, limit
+                )
             rows: list[tuple[str, Any]] = []
             cursor = after
             last_returned: str | None = None
@@ -1011,7 +1028,7 @@ class Database:
                 page = self._storage.scan(prefix, cursor, 1000)
                 for key, value in page["records"]:
                     cursor = key
-                    if filter.matches(value):
+                    if compiled.matches(value):
                         if len(rows) == limit:
                             has_more = True
                             break
@@ -1030,6 +1047,125 @@ class Database:
             run_query,
             level=logging.DEBUG,
         )
+
+    def aggregate(
+        self,
+        field: str,
+        op: str = "count",
+        *,
+        filter: Filter | None = None,
+    ) -> int | float | None:
+        """Compute an aggregation ('avg', 'sum', 'count', 'min', 'max') over numeric field/column values."""
+        if not isinstance(field, str) or not field:
+            raise TypeError("field must be a non-empty string.")
+        if op not in {"avg", "sum", "count", "min", "max"}:
+            raise InvalidConfigurationError("op must be one of: avg, sum, count, min, max.")
+        if filter is not None and not callable(getattr(filter, "matches", None)):
+            raise TypeError("filter must implement matches(value).")
+        if self._storage is None:
+            self.start()
+
+        compiled = compile_filter(filter) if filter is not None else None
+
+        def run_aggregate() -> int | float | None:
+            if (
+                self._storage is not self
+                and hasattr(self._storage, "aggregate")
+                and (compiled is None or compiled.ast is not None)
+            ):
+                return self._storage.aggregate(
+                    field,
+                    op,
+                    compiled.ast if compiled is not None else None,
+                    compiled.plan_hash if compiled is not None else 0,
+                )
+            col_idx = parse_column_index(field)
+            count = 0
+            nums: list[float] = []
+            cursor: str | None = None
+            while True:
+                page = self._storage.scan("", cursor, 1000)
+                for key, value in page["records"]:
+                    cursor = key
+                    if compiled is not None and not compiled.matches(value):
+                        continue
+                    extracted: Any = None
+                    present = False
+                    if isinstance(value, dict) and field in value:
+                        extracted = value[field]
+                        present = extracted is not None
+                    elif (
+                        col_idx is not None
+                        and isinstance(value, (list, tuple))
+                        and col_idx < len(value)
+                    ):
+                        extracted = value[col_idx]
+                        present = extracted is not None
+                    if not present:
+                        continue
+                    count += 1
+                    if op != "count" and not isinstance(extracted, bool) and isinstance(extracted, (int, float)):
+                        nums.append(float(extracted))
+                if not page["has_more"]:
+                    break
+            if op == "count":
+                return count
+            if not nums:
+                return 0.0 if op == "sum" else None
+            if op == "sum":
+                return sum(nums)
+            if op == "avg":
+                return sum(nums) / len(nums)
+            if op == "min":
+                return min(nums)
+            return max(nums)
+
+        return self._observe("query.aggregate", run_aggregate, level=logging.DEBUG)
+
+    def extract(
+        self,
+        key: str,
+        col: str | None = None,
+        path: str | None = None,
+    ) -> Any:
+        """Extract a nested value via JSONPath from a record or column without full deserialization."""
+        if not isinstance(key, str) or not key:
+            raise TypeError("key must be a non-empty string.")
+        if path is None:
+            if col is None:
+                raise TypeError("extract() requires a 'path' argument.")
+            resolved_col = ""
+            resolved_path = col
+        else:
+            resolved_col = col or ""
+            resolved_path = path
+        if not isinstance(resolved_path, str) or not resolved_path:
+            raise TypeError("path must be a non-empty string.")
+        if self._storage is None:
+            self.start()
+
+        def run_extract() -> Any:
+            if self._storage is not self and hasattr(self._storage, "extract"):
+                return self._storage.extract(key, resolved_path, resolved_col)
+            record = self.get(key, None) if self._storage is self else self._storage.get(key, None)
+            if record is None:
+                return None
+            target = record
+            if resolved_col:
+                if isinstance(record, dict):
+                    if resolved_col not in record:
+                        return None
+                    target = record[resolved_col]
+                elif isinstance(record, (list, tuple)):
+                    col_idx = parse_column_index(resolved_col)
+                    if col_idx is None or col_idx >= len(record):
+                        return None
+                    target = record[col_idx]
+                else:
+                    return None
+            return extract_json_path(target, resolved_path)
+
+        return self._observe("query.extract", run_extract, level=logging.DEBUG)
 
     def contains_many(self, keys: Any) -> list[bool]:
         materialized_keys = self._validate_multi_read_keys(keys)
@@ -1142,16 +1278,28 @@ class Database:
     def create_index(
         self,
         name: str,
-        field: str,
-        index_type: str = "hash",
+        field: str = "",
+        index_type: str | None = None,
         unique: bool = False,
+        *,
+        col: str | None = None,
+        json_path: str | None = None,
     ) -> None:
-        """Build a persistent secondary index over one top-level mapping field."""
+        """Build a persistent secondary index over a top-level field, column, or JSON path."""
+        if json_path is not None:
+            if not isinstance(json_path, str) or not json_path:
+                raise TypeError("json_path must be a non-empty string.")
+            target_col = col if col is not None else field
+            resolved_field = f"@jp:{target_col}:{json_path}"
+            resolved_type = index_type if index_type is not None else "ordered"
+        else:
+            resolved_field = col if (not field and col is not None) else field
+            resolved_type = index_type if index_type is not None else "hash"
         if self._storage is None:
             self.start()
         self._observe(
             "index.create",
-            lambda: self._storage.create_index(name, field, index_type, unique),
+            lambda: self._storage.create_index(name, resolved_field, resolved_type, unique),
         )
 
     def create_composite_index(
@@ -1891,6 +2039,7 @@ class RomDatabase(Database):
 
         self._store: dict[str, list[Any]] = {}
         self._tombstones: set[str] = set()
+        self._indexes: dict[str, dict[str, Any]] = {}
         self._wal_bytes = 0
 
         # Load existing data from ROM .kr file if present
@@ -1902,7 +2051,13 @@ class RomDatabase(Database):
                     header = fp.read(16)
                     if header.startswith(b"KOR_ROM_DB"):
                         hlen = struct.unpack("<I", fp.read(4))[0]
-                        _ = fp.read(hlen)  # Skip metadata JSON
+                        meta_raw = fp.read(hlen)
+                        try:
+                            meta_loaded = json.loads(meta_raw.decode("utf-8"))
+                            if isinstance(meta_loaded, dict) and isinstance(meta_loaded.get("indexes"), dict):
+                                self._indexes.update(meta_loaded["indexes"])
+                        except Exception:
+                            pass
                         try:
                             loaded = marshal.load(fp)
                             if isinstance(loaded, dict):
@@ -2266,6 +2421,72 @@ class RomDatabase(Database):
             self._fp.flush()
         return {"checkpoint_performed": True, "status": "ok"}
 
+    def create_index(
+        self,
+        name: str,
+        field: str = "",
+        index_type: str | None = None,
+        unique: bool = False,
+        *,
+        col: str | None = None,
+        json_path: str | None = None,
+    ) -> None:
+        if self._closed:
+            raise StorageClosedError("Database is closed.")
+        if self._read_only:
+            raise ReadOnlyError("Database is open in read-only mode.")
+        if not isinstance(name, str) or not name:
+            raise ValueError("Index name must be a non-empty string.")
+        with self._lock:
+            self._indexes[name] = {
+                "name": name,
+                "field": field,
+                "col": col or field,
+                "json_path": json_path,
+                "index_type": index_type or ("ordered" if json_path else "hash"),
+                "unique": bool(unique),
+            }
+
+    def find(self, field: str, value: Any) -> list[tuple[str, Any]]:
+        if self._closed:
+            raise StorageClosedError("Database is closed.")
+        with self._lock:
+            idx_meta = self._indexes.get(field)
+            if idx_meta is None:
+                for entry in self._indexes.values():
+                    if entry.get("field") == field:
+                        idx_meta = entry
+                        break
+            matches: list[tuple[str, Any]] = []
+            for key, row in self._store.items():
+                if self._tombstones and key in self._tombstones:
+                    continue
+                if idx_meta is not None and idx_meta.get("json_path"):
+                    col_name = idx_meta.get("col") or ""
+                    target = row
+                    if col_name:
+                        col_idx = parse_column_index(col_name)
+                        if col_idx is not None and isinstance(row, (list, tuple)) and col_idx < len(row):
+                            target = row[col_idx]
+                        elif isinstance(row, dict) and col_name in row:
+                            target = row[col_name]
+                        else:
+                            continue
+                    actual = extract_json_path(target, idx_meta["json_path"])
+                else:
+                    col_name = idx_meta["col"] if idx_meta is not None else field
+                    col_idx = parse_column_index(col_name)
+                    if col_idx is not None and isinstance(row, (list, tuple)) and col_idx < len(row):
+                        actual = row[col_idx]
+                    elif isinstance(row, dict) and col_name in row:
+                        actual = row[col_name]
+                    else:
+                        continue
+                if type(actual) is type(value) and actual == value:
+                    matches.append((key, list(row) if isinstance(row, list) else row))
+            matches.sort(key=lambda item: item[0])
+            return matches
+
     def compact(self) -> dict[str, Any]:
         with self._lock:
             self._fp.flush()
@@ -2356,6 +2577,7 @@ class RomDatabase(Database):
                         "data_in_ram": False,
                         "snapshots_enabled": False,
                         "max_memory_mib": 0,
+                        "indexes": self._indexes,
                     }
                     meta_bytes = json.dumps(meta).encode("utf-8")
                     tmp_file = self._db_file.with_suffix(".tmp_snap")

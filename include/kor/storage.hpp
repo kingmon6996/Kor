@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <condition_variable>
@@ -17,6 +18,7 @@
 #include "kor/hash_index.hpp"
 #include "kor/memory_tracker.hpp"
 #include "kor/observability.hpp"
+#include "kor/query_engine.hpp"
 #include "kor/record.hpp"
 #include "kor/secondary_index.hpp"
 #include "kor/shard_lock.hpp"
@@ -168,6 +170,20 @@ public:
     ScanPage scan(const std::string& prefix,
                   const std::optional<std::string>& after,
                   std::size_t limit) const;
+    // Phase 4: Compiled Query Plans, SIMD Aggregation, JSON Path Extraction
+    ScanPage query_compiled(const QueryInstruction& plan,
+                            std::size_t plan_hash,
+                            const std::string& prefix,
+                            const std::optional<std::string>& after,
+                            std::size_t limit) const;
+    std::optional<Value> aggregate(
+        const std::string& field,
+        const std::string& op,
+        const std::optional<QueryInstruction>& filter_plan = std::nullopt,
+        std::size_t plan_hash = 0U) const;
+    std::optional<Value> extract(const std::string& key,
+                                 const std::string& path,
+                                 const std::string& col = "") const;
     void stop_auto_snapshot_worker() noexcept;
 
 private:
@@ -175,12 +191,14 @@ private:
 
     WriterLease acquire_writer();
     void release_writer() noexcept;
+    void ensure_no_active_writer();
     void start_auto_snapshot_worker();
     void auto_snapshot_loop() noexcept;
     void record_auto_snapshot_error(const std::string& error);
     CompactionResult checkpoint_internal(bool require_shrink);
     void ensure_usable() const;
     void ensure_writable() const;
+    void publish_single_key_locked(const WalMutation& mutation);
     void publish_mutations_locked(const std::vector<WalMutation>& mutations,
                                   bool clear_first,
                                   bool persist,
@@ -196,8 +214,10 @@ private:
     std::condition_variable writer_gate_condition_;
     bool writer_active_ = false;
     std::thread::id writer_owner_;
-    bool closed_ = false;
-    bool recovery_required_ = false;
+    mutable std::mutex secondary_index_mutex_;
+    std::atomic<bool> has_secondary_indexes_{false};
+    std::atomic<bool> closed_{false};
+    std::atomic<bool> recovery_required_{false};
     bool read_only_ = false;
     HashIndex index_;
     SecondaryIndexManager secondary_indexes_;

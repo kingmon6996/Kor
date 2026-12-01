@@ -51,6 +51,7 @@ add_library(kor_engine STATIC
     src/chunk_manager.cpp
     src/page_store.cpp
     src/aries.cpp
+    src/query_engine.cpp
 )
 
 target_include_directories(kor_engine

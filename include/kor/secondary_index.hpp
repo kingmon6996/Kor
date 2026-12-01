@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "kor/hash_index.hpp"
+#include "kor/query_engine.hpp"
 #include "kor/wal.hpp"
 
 namespace kor {
@@ -72,6 +73,13 @@ public:
         const std::optional<std::vector<Value>>& maximum,
         bool include_minimum,
         bool include_maximum) const;
+    std::optional<std::string> resolve_index_field(const std::string& field_or_name) const;
+    std::optional<SimdNumericStats> try_simd_aggregate(
+        const std::string& field_or_name,
+        const std::optional<double>& minimum,
+        const std::optional<double>& maximum,
+        bool include_minimum,
+        bool include_maximum) const;
 
     static void validate_definition(const IndexDefinition& definition);
     static bool is_supported_scalar(const Value& value) noexcept;
@@ -103,6 +111,9 @@ private:
         std::map<Value, std::set<std::string>, ValueLess> ordered_entries;
         std::map<std::vector<Value>, std::set<std::string>, CompositeLess> composite_entries;
         std::uint64_t entry_count = 0;
+        // Phase 4.2: dense columnar numeric cache for SIMD scans on ordered indexes
+        mutable std::vector<double> columnar_numbers;
+        mutable bool columnar_dirty = true;
     };
 
     static std::optional<Value> extract(const Value& record, const std::string& field);

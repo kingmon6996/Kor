@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <mutex>
 
 #include "kor/value.hpp"
 
@@ -19,6 +20,8 @@ struct MemoryStats {
 class MemoryTracker {
 public:
     explicit MemoryTracker(std::uint64_t limit_bytes = 64ULL * 1024ULL * 1024ULL);
+    MemoryTracker(const MemoryTracker& other);
+    MemoryTracker& operator=(const MemoryTracker& other);
 
     std::uint64_t limit_bytes() const noexcept;
     void set_limit(std::uint64_t limit_bytes);
@@ -31,9 +34,15 @@ public:
 
     bool would_exceed_limit(std::uint64_t extra_bytes) const noexcept;
     void ensure_additional_bytes(std::uint64_t bytes) const;
+    void ensure_set_fits(const std::string& key,
+                         const Value* old_value,
+                         const Value& new_value) const;
     MemoryStats stats() const noexcept;
 
 private:
+    bool would_exceed_limit_locked(std::uint64_t extra_bytes) const noexcept;
+
+    mutable std::mutex mutex_;
     std::uint64_t limit_bytes_ = 0;
     std::uint64_t key_bytes_ = 0;
     std::uint64_t value_bytes_ = 0;

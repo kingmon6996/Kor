@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -130,6 +131,7 @@ private:
     bool metadata_degraded_ = false;
     bool read_only_ = false;
     bool open_ = false;
+    mutable std::recursive_mutex wal_mutex_;
 };
 
 }  // namespace kor

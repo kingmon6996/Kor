@@ -3,6 +3,7 @@
 #include "kor/aries.hpp"
 #include "kor/exceptions.hpp"
 #include "kor/page_store.hpp"
+#include "kor/query_engine.hpp"
 #include "kor/serializer.hpp"
 #include "kor/transaction.hpp"
 
@@ -361,6 +362,7 @@ Storage::Storage(std::uint64_t max_memory_bytes,
     index_.swap(recovered_index);
     tracker_ = recovered_tracker;
     secondary_indexes_.swap(recovered_secondary_indexes);
+    has_secondary_indexes_.store(!secondary_indexes_.list().empty(), std::memory_order_release);
     runtime_metrics_.increment(MetricCounter::kRecoveryCount);
 
     // Phase 1: initialise disk-primary PageStore alongside the existing WAL.
@@ -374,18 +376,22 @@ Storage::Storage(std::uint64_t max_memory_bytes,
             const auto pages_dir =
                 database_path.parent_path() /
                 (database_path.stem().string() + ".pages");
-            const std::size_t buffer_frames = std::max<std::size_t>(
-                32U,
-                static_cast<std::size_t>(max_memory_bytes / 8192U / 4U));
-            page_store_ = std::make_unique<PageStore>(pages_dir, buffer_frames);
-            page_store_->open();
-            // Populate page store in-memory from recovered index.
-            // set() is idempotent; existing pages are overwritten with the
-            // latest value from the WAL.
-            for (const auto& [key, record] : index_.entries()) {
-                if (record.valid) {
-                    page_store_->set(key, record.value);
-                }
+            const bool is_kor_folder_layout =
+                database_path.parent_path().parent_path().filename() == ".kor";
+            if (is_kor_folder_layout || std::filesystem::exists(pages_dir)) {
+                const std::size_t buffer_frames = std::max<std::size_t>(
+                    32U,
+                    static_cast<std::size_t>(max_memory_bytes / 8192U / 4U));
+                page_store_ = std::make_unique<PageStore>(pages_dir, buffer_frames);
+                page_store_->open();
+                // Populate page store in-memory from recovered index.
+                // set() is idempotent; existing pages are overwritten with the
+                // latest value from the WAL.
+                index_.for_each([&](const std::string& key, const Record& record) {
+                    if (record.valid) {
+                        page_store_->set(key, record.value);
+                    }
+                });
             }
             // PageStore will be fsynced on the next WAL checkpoint.
         } catch (const std::exception& ex) {
@@ -550,12 +556,16 @@ bool Storage::set(const std::string& key, const Value& value) {
     MetricTimer timer(runtime_metrics_, LatencyKind::kWrite);
     validate_key(key);
     validate_value(value);
+    ensure_no_active_writer();
+    std::shared_lock<std::shared_mutex> db_fence(mutex_);
+    std::unique_lock<std::mutex> sec_lock(secondary_index_mutex_, std::defer_lock);
+    if (has_secondary_indexes_.load(std::memory_order_acquire)) {
+        sec_lock.lock();
+    }
     auto shard_lock = shard_locks_.write(key);
-    auto writer = acquire_writer();
-    std::unique_lock<std::shared_mutex> lock(mutex_);
     ensure_usable();
     const bool inserted = !index_.contains(key);
-    publish_mutations_locked({WalMutation{WalOperationType::kSet, key, value}}, false, true, false);
+    publish_single_key_locked(WalMutation{WalOperationType::kSet, key, value});
     timer.success();
     return inserted;
 }
@@ -563,8 +573,8 @@ bool Storage::set(const std::string& key, const Value& value) {
 std::optional<Value> Storage::get(const std::string& key) const {
     MetricTimer timer(runtime_metrics_, LatencyKind::kRead);
     validate_key(key);
-    auto shard_lock = shard_locks_.read(key);
     std::shared_lock<std::shared_mutex> lock(mutex_);
+    auto shard_lock = shard_locks_.read(key);
     ensure_usable();
     const auto existing = index_.get(key);
     if (!existing.has_value()) {
@@ -591,6 +601,7 @@ std::vector<std::optional<Value>> Storage::get_many(const std::vector<std::strin
     std::vector<std::optional<Value>> results;
     results.reserve(keys.size());
     for (const auto& key : keys) {
+        auto shard_lock = shard_locks_.read(key);
         const auto record = index_.get(key);
         results.emplace_back(record.has_value()
                                  ? std::optional<Value>(record->value)
@@ -615,6 +626,7 @@ std::vector<bool> Storage::contains_many(const std::vector<std::string>& keys) c
     std::vector<bool> results;
     results.reserve(keys.size());
     for (const auto& key : keys) {
+        auto shard_lock = shard_locks_.read(key);
         results.push_back(index_.contains(key));
     }
     runtime_metrics_.increment(MetricCounter::kReads, static_cast<std::uint64_t>(keys.size()));
@@ -625,8 +637,8 @@ std::vector<bool> Storage::contains_many(const std::vector<std::string>& keys) c
 bool Storage::exists(const std::string& key) const {
     MetricTimer timer(runtime_metrics_, LatencyKind::kRead);
     validate_key(key);
-    auto shard_lock = shard_locks_.read(key);
     std::shared_lock<std::shared_mutex> lock(mutex_);
+    auto shard_lock = shard_locks_.read(key);
     ensure_usable();
     const bool result = index_.contains(key);
     runtime_metrics_.increment(MetricCounter::kReads);
@@ -637,13 +649,17 @@ bool Storage::exists(const std::string& key) const {
 bool Storage::erase(const std::string& key) {
     MetricTimer timer(runtime_metrics_, LatencyKind::kDelete);
     validate_key(key);
+    ensure_no_active_writer();
+    std::shared_lock<std::shared_mutex> db_fence(mutex_);
+    std::unique_lock<std::mutex> sec_lock(secondary_index_mutex_, std::defer_lock);
+    if (has_secondary_indexes_.load(std::memory_order_acquire)) {
+        sec_lock.lock();
+    }
     auto shard_lock = shard_locks_.write(key);
-    auto writer = acquire_writer();
-    std::unique_lock<std::shared_mutex> lock(mutex_);
     ensure_usable();
     ensure_writable();
     const bool existed = index_.contains(key);
-    publish_mutations_locked({WalMutation{WalOperationType::kDelete, key, Value(nullptr)}}, false, true, false);
+    publish_single_key_locked(WalMutation{WalOperationType::kDelete, key, Value(nullptr)});
     timer.success();
     return existed;
 }
@@ -659,9 +675,9 @@ std::vector<std::pair<std::string, Value>> Storage::list_records() const {
     ensure_usable();
     std::vector<std::pair<std::string, Value>> rows;
     rows.reserve(index_.size());
-    for (const auto& [key, record] : index_.entries()) {
+    index_.for_each_sharded(shard_locks_, [&](const std::string& key, const Record& record) {
         rows.emplace_back(key, record.value);
-    }
+    });
     std::sort(rows.begin(), rows.end(), [](const auto& lhs, const auto& rhs) {
         return lhs.first < rhs.first;
     });
@@ -826,9 +842,9 @@ CompactionResult Storage::checkpoint_internal(bool require_shrink) {
     tracker_.ensure_additional_bytes(
         static_cast<std::uint64_t>(index_.size()) * sizeof(CheckpointRecordRef));
     records.reserve(index_.size());
-    for (const auto& [key, record] : index_.entries()) {
+    index_.for_each([&](const std::string& key, const Record& record) {
         records.push_back(CheckpointRecordRef{&key, &record.value});
-    }
+    });
     std::sort(records.begin(), records.end(), [](const auto& lhs, const auto& rhs) {
         return *lhs.key < *rhs.key;
     });
@@ -922,11 +938,11 @@ CompactionResult Storage::checkpoint_internal(bool require_shrink) {
         if (page_store_) {
             try {
                 page_store_->clear();
-                for (const auto& [key, record] : index_.entries()) {
+                index_.for_each([&](const std::string& key, const Record& record) {
                     if (record.valid) {
                         page_store_->set(key, record.value);
                     }
-                }
+                });
                 page_store_->checkpoint();
             } catch (...) {
                 // PageStore sync failure is non-fatal.
@@ -947,30 +963,38 @@ CompactionResult Storage::checkpoint_internal(bool require_shrink) {
 bool Storage::set_if_absent(const std::string& key, const Value& value) {
     validate_key(key);
     validate_value(value);
+    ensure_no_active_writer();
+    std::shared_lock<std::shared_mutex> db_fence(mutex_);
+    std::unique_lock<std::mutex> sec_lock(secondary_index_mutex_, std::defer_lock);
+    if (has_secondary_indexes_.load(std::memory_order_acquire)) {
+        sec_lock.lock();
+    }
     auto shard_lock = shard_locks_.write(key);
-    auto writer = acquire_writer();
-    std::unique_lock<std::shared_mutex> lock(mutex_);
     ensure_usable();
     ensure_writable();
     if (index_.contains(key)) {
         return false;
     }
-    publish_mutations_locked({WalMutation{WalOperationType::kSet, key, value}}, false, true, false);
+    publish_single_key_locked(WalMutation{WalOperationType::kSet, key, value});
     return true;
 }
 
 bool Storage::replace(const std::string& key, const Value& value) {
     validate_key(key);
     validate_value(value);
+    ensure_no_active_writer();
+    std::shared_lock<std::shared_mutex> db_fence(mutex_);
+    std::unique_lock<std::mutex> sec_lock(secondary_index_mutex_, std::defer_lock);
+    if (has_secondary_indexes_.load(std::memory_order_acquire)) {
+        sec_lock.lock();
+    }
     auto shard_lock = shard_locks_.write(key);
-    auto writer = acquire_writer();
-    std::unique_lock<std::shared_mutex> lock(mutex_);
     ensure_usable();
     ensure_writable();
     if (!index_.contains(key)) {
         return false;
     }
-    publish_mutations_locked({WalMutation{WalOperationType::kSet, key, value}}, false, true, false);
+    publish_single_key_locked(WalMutation{WalOperationType::kSet, key, value});
     return true;
 }
 
@@ -980,42 +1004,54 @@ bool Storage::compare_and_set(const std::string& key,
     validate_key(key);
     validate_value(expected);
     validate_value(desired);
+    ensure_no_active_writer();
+    std::shared_lock<std::shared_mutex> db_fence(mutex_);
+    std::unique_lock<std::mutex> sec_lock(secondary_index_mutex_, std::defer_lock);
+    if (has_secondary_indexes_.load(std::memory_order_acquire)) {
+        sec_lock.lock();
+    }
     auto shard_lock = shard_locks_.write(key);
-    auto writer = acquire_writer();
-    std::unique_lock<std::shared_mutex> lock(mutex_);
     ensure_usable();
     ensure_writable();
     const auto current = index_.get(key);
     if (!current.has_value() || current->value != expected) {
         return false;
     }
-    publish_mutations_locked({WalMutation{WalOperationType::kSet, key, desired}}, false, true, false);
+    publish_single_key_locked(WalMutation{WalOperationType::kSet, key, desired});
     return true;
 }
 
 std::optional<Value> Storage::get_and_set(const std::string& key, const Value& value) {
     validate_key(key);
     validate_value(value);
+    ensure_no_active_writer();
+    std::shared_lock<std::shared_mutex> db_fence(mutex_);
+    std::unique_lock<std::mutex> sec_lock(secondary_index_mutex_, std::defer_lock);
+    if (has_secondary_indexes_.load(std::memory_order_acquire)) {
+        sec_lock.lock();
+    }
     auto shard_lock = shard_locks_.write(key);
-    auto writer = acquire_writer();
-    std::unique_lock<std::shared_mutex> lock(mutex_);
     ensure_usable();
     ensure_writable();
     const auto current = index_.get(key);
-    publish_mutations_locked({WalMutation{WalOperationType::kSet, key, value}}, false, true, false);
+    publish_single_key_locked(WalMutation{WalOperationType::kSet, key, value});
     return current.has_value() ? std::optional<Value>(current->value) : std::nullopt;
 }
 
 std::optional<Value> Storage::get_and_delete(const std::string& key) {
     validate_key(key);
+    ensure_no_active_writer();
+    std::shared_lock<std::shared_mutex> db_fence(mutex_);
+    std::unique_lock<std::mutex> sec_lock(secondary_index_mutex_, std::defer_lock);
+    if (has_secondary_indexes_.load(std::memory_order_acquire)) {
+        sec_lock.lock();
+    }
     auto shard_lock = shard_locks_.write(key);
-    auto writer = acquire_writer();
-    std::unique_lock<std::shared_mutex> lock(mutex_);
     ensure_usable();
     ensure_writable();
     const auto current = index_.get(key);
     if (current.has_value()) {
-        publish_mutations_locked({WalMutation{WalOperationType::kDelete, key, Value(nullptr)}}, false, true, false);
+        publish_single_key_locked(WalMutation{WalOperationType::kDelete, key, Value(nullptr)});
     }
     return current.has_value() ? std::optional<Value>(current->value) : std::nullopt;
 }
@@ -1112,7 +1148,87 @@ void Storage::release_writer() noexcept {
         writer_active_ = false;
         writer_owner_ = std::thread::id();
     }
-    writer_gate_condition_.notify_one();
+    writer_gate_condition_.notify_all();
+}
+
+void Storage::ensure_no_active_writer() {
+    std::unique_lock<std::mutex> lock(writer_gate_mutex_);
+    if (writer_active_ && writer_owner_ == std::this_thread::get_id()) {
+        throw TransactionStateError("A writer operation cannot be nested inside an active transaction.");
+    }
+    writer_gate_condition_.wait(lock, [this] { return !writer_active_; });
+}
+
+void Storage::publish_single_key_locked(const WalMutation& mutation) {
+    ensure_writable();
+    const auto current = index_.get(mutation.key);
+    const auto old_value = current.has_value() ? std::optional<Value>(current->value) : std::nullopt;
+
+    if (mutation.operation == WalOperationType::kSet) {
+        tracker_.ensure_set_fits(
+            mutation.key,
+            old_value.has_value() ? &(*old_value) : nullptr,
+            mutation.value);
+    }
+
+    if (!has_secondary_indexes_.load(std::memory_order_acquire)) {
+        if (wal_) {
+            try {
+                if (mutation.operation == WalOperationType::kSet) {
+                    wal_->append_set(mutation.key, mutation.value);
+                } else if (mutation.operation == WalOperationType::kDelete) {
+                    wal_->append_delete(mutation.key);
+                }
+            } catch (const TransactionCommitError&) {
+                recovery_required_ = true;
+                throw;
+            } catch (const PersistenceError&) {
+                recovery_required_ = true;
+                throw;
+            }
+        }
+        apply_mutation(index_, tracker_, mutation);
+        if (mutation.operation == WalOperationType::kSet) {
+            runtime_metrics_.increment(MetricCounter::kWrites);
+        } else if (mutation.operation == WalOperationType::kDelete) {
+            runtime_metrics_.increment(MetricCounter::kDeletes);
+        }
+        return;
+    }
+
+    // With active secondary indexes: stage index change + check uniqueness BEFORE WAL write.
+    tracker_.ensure_additional_bytes(secondary_indexes_.estimated_memory_bytes());
+    SecondaryIndexManager staged_sec = secondary_indexes_;
+    const std::optional<Value> new_value =
+        mutation.operation == WalOperationType::kSet ? std::optional<Value>(mutation.value) : std::nullopt;
+    staged_sec.apply_change(mutation.key, old_value, new_value);
+    const auto staged_index_bytes = staged_sec.estimated_memory_bytes();
+    tracker_.ensure_additional_bytes(staged_index_bytes);
+
+    if (wal_) {
+        try {
+            if (mutation.operation == WalOperationType::kSet) {
+                wal_->append_set(mutation.key, mutation.value);
+            } else if (mutation.operation == WalOperationType::kDelete) {
+                wal_->append_delete(mutation.key);
+            }
+        } catch (const TransactionCommitError&) {
+            recovery_required_ = true;
+            throw;
+        } catch (const PersistenceError&) {
+            recovery_required_ = true;
+            throw;
+        }
+    }
+
+    apply_mutation(index_, tracker_, mutation);
+    secondary_indexes_.swap(staged_sec);
+    tracker_.set_index_bytes(staged_index_bytes);
+    if (mutation.operation == WalOperationType::kSet) {
+        runtime_metrics_.increment(MetricCounter::kWrites);
+    } else if (mutation.operation == WalOperationType::kDelete) {
+        runtime_metrics_.increment(MetricCounter::kDeletes);
+    }
 }
 
 void Storage::ensure_usable() const {
@@ -1351,6 +1467,7 @@ void Storage::create_index(const std::string& name,
     }
     secondary_indexes_.swap(staged_indexes);
     tracker_ = staged_tracker;
+    has_secondary_indexes_.store(!secondary_indexes_.list().empty(), std::memory_order_release);
     runtime_metrics_.increment(MetricCounter::kIndexBuildCount);
     timer.success();
 }
@@ -1406,6 +1523,7 @@ void Storage::create_composite_index(const std::string& name,
     }
     secondary_indexes_.swap(staged_indexes);
     tracker_ = staged_tracker;
+    has_secondary_indexes_.store(!secondary_indexes_.list().empty(), std::memory_order_release);
     runtime_metrics_.increment(MetricCounter::kIndexBuildCount);
     timer.success();
 }
@@ -1435,11 +1553,13 @@ void Storage::drop_index(const std::string& name) {
     }
     secondary_indexes_.swap(staged_indexes);
     tracker_ = staged_tracker;
+    has_secondary_indexes_.store(!secondary_indexes_.list().empty(), std::memory_order_release);
 }
 
 std::vector<IndexInfo> Storage::list_indexes() const {
     std::shared_lock<std::shared_mutex> lock(mutex_);
     ensure_usable();
+    std::lock_guard<std::mutex> sec_lock(secondary_index_mutex_);
     return secondary_indexes_.list();
 }
 
@@ -1458,36 +1578,40 @@ std::vector<std::pair<std::string, Value>> Storage::find(const std::string& fiel
         return {};
     }
 
+    std::optional<std::string> resolved_field;
+    std::optional<std::vector<std::string>> indexed;
+    {
+        std::lock_guard<std::mutex> sec_lock(secondary_index_mutex_);
+        resolved_field = secondary_indexes_.resolve_index_field(field);
+        indexed = secondary_indexes_.find_equal(field, value);
+    }
+    const std::string& verify_field = resolved_field.has_value() ? *resolved_field : field;
+
     std::vector<std::string> candidates;
-    const auto indexed = secondary_indexes_.find_equal(field, value);
     if (indexed.has_value()) {
         runtime_metrics_.increment(MetricCounter::kIndexedQueries);
         candidates = *indexed;
     } else {
         runtime_metrics_.increment(MetricCounter::kFullScanQueries);
         candidates.reserve(index_.size());
-        for (const auto& [key, record] : index_.entries()) {
-            if (!record.value.is_map()) {
-                continue;
-            }
-            const auto& fields = std::get<ValueMap>(record.value.data);
-            const auto found = fields.find(field);
-            if (found != fields.end() && !found->second.is_null() && found->second == value) {
+        index_.for_each_sharded(shard_locks_, [&](const std::string& key, const Record& record) {
+            const auto found = extract_record_field(record.value, verify_field);
+            if (found.has_value() && !found->is_null() && *found == value) {
                 candidates.push_back(key);
             }
-        }
+        });
     }
     std::sort(candidates.begin(), candidates.end());
     std::vector<std::pair<std::string, Value>> results;
     results.reserve(candidates.size());
     for (const auto& key : candidates) {
+        auto shard_lock = shard_locks_.read(key);
         const auto record = index_.get(key);
-        if (!record.has_value() || !record->value.is_map()) {
+        if (!record.has_value()) {
             continue;
         }
-        const auto& fields = std::get<ValueMap>(record->value.data);
-        const auto found = fields.find(field);
-        if (found != fields.end() && found->second == value) {
+        const auto found = extract_record_field(record->value, verify_field);
+        if (found.has_value() && *found == value) {
             results.emplace_back(key, record->value);
         }
     }
@@ -1508,39 +1632,43 @@ std::vector<std::pair<std::string, Value>> Storage::find_range(const std::string
     std::shared_lock<std::shared_mutex> lock(mutex_);
     ensure_usable();
 
+    std::optional<std::string> resolved_field;
+    std::optional<std::vector<std::string>> indexed;
+    {
+        std::lock_guard<std::mutex> sec_lock(secondary_index_mutex_);
+        resolved_field = secondary_indexes_.resolve_index_field(field);
+        indexed = secondary_indexes_.find_range(field, minimum, maximum, include_minimum, include_maximum);
+    }
+    const std::string& verify_field = resolved_field.has_value() ? *resolved_field : field;
+
     std::vector<std::string> candidates;
-    const auto indexed = secondary_indexes_.find_range(field, minimum, maximum, include_minimum, include_maximum);
     if (indexed.has_value()) {
         runtime_metrics_.increment(MetricCounter::kIndexedQueries);
         candidates = *indexed;
     } else {
         runtime_metrics_.increment(MetricCounter::kFullScanQueries);
         candidates.reserve(index_.size());
-        for (const auto& [key, record] : index_.entries()) {
-            if (!record.value.is_map()) {
-                continue;
-            }
-            const auto& fields = std::get<ValueMap>(record.value.data);
-            const auto found = fields.find(field);
-            if (found != fields.end() &&
-                SecondaryIndexManager::range_matches(found->second, minimum, maximum,
+        index_.for_each_sharded(shard_locks_, [&](const std::string& key, const Record& record) {
+            const auto found = extract_record_field(record.value, verify_field);
+            if (found.has_value() &&
+                SecondaryIndexManager::range_matches(*found, minimum, maximum,
                                                      include_minimum, include_maximum)) {
                 candidates.push_back(key);
             }
-        }
+        });
     }
     std::sort(candidates.begin(), candidates.end());
     std::vector<std::pair<std::string, Value>> results;
     results.reserve(candidates.size());
     for (const auto& key : candidates) {
+        auto shard_lock = shard_locks_.read(key);
         const auto record = index_.get(key);
-        if (!record.has_value() || !record->value.is_map()) {
+        if (!record.has_value()) {
             continue;
         }
-        const auto& fields = std::get<ValueMap>(record->value.data);
-        const auto found = fields.find(field);
-        if (found != fields.end() &&
-            SecondaryIndexManager::range_matches(found->second, minimum, maximum,
+        const auto found = extract_record_field(record->value, verify_field);
+        if (found.has_value() &&
+            SecondaryIndexManager::range_matches(*found, minimum, maximum,
                                                  include_minimum, include_maximum)) {
             results.emplace_back(key, record->value);
         }
@@ -1569,20 +1697,25 @@ std::vector<std::pair<std::string, Value>> Storage::find_composite(
     MetricTimer timer(runtime_metrics_, LatencyKind::kQuery);
     std::shared_lock<std::shared_mutex> lock(mutex_);
     ensure_usable();
-    const auto indexed = secondary_indexes_.find_composite(fields, values);
+    std::optional<std::vector<std::string>> indexed;
+    {
+        std::lock_guard<std::mutex> sec_lock(secondary_index_mutex_);
+        indexed = secondary_indexes_.find_composite(fields, values);
+    }
     std::vector<std::pair<std::string, Value>> results;
     if (indexed.has_value()) {
         results.reserve(indexed->size());
         for (const auto& key : *indexed) {
+            auto shard_lock = shard_locks_.read(key);
             const auto record = index_.get(key);
             if (record.has_value()) {
                 results.emplace_back(key, record->value);
             }
         }
     } else {
-        for (const auto& [key, record] : index_.entries()) {
+        index_.for_each_sharded(shard_locks_, [&](const std::string& key, const Record& record) {
             if (!record.value.is_map()) {
-                continue;
+                return;
             }
             const auto& map = std::get<ValueMap>(record.value.data);
             bool matches = true;
@@ -1598,7 +1731,7 @@ std::vector<std::pair<std::string, Value>> Storage::find_composite(
             if (matches) {
                 results.emplace_back(key, record.value);
             }
-        }
+        });
         std::sort(results.begin(), results.end(), [](const auto& lhs, const auto& rhs) {
             return lhs.first < rhs.first;
         });
@@ -1624,14 +1757,19 @@ std::vector<std::pair<std::string, Value>> Storage::find_composite_range(
     MetricTimer timer(runtime_metrics_, LatencyKind::kQuery);
     std::shared_lock<std::shared_mutex> lock(mutex_);
     ensure_usable();
-    const auto indexed = secondary_indexes_.find_composite_range(
-        fields, minimum, maximum, include_minimum, include_maximum);
+    std::optional<std::vector<std::string>> indexed;
+    {
+        std::lock_guard<std::mutex> sec_lock(secondary_index_mutex_);
+        indexed = secondary_indexes_.find_composite_range(
+            fields, minimum, maximum, include_minimum, include_maximum);
+    }
     if (!indexed.has_value()) {
         throw InvalidIndexDefinitionError("Composite range lookup requires a matching ordered index.");
     }
     std::vector<std::pair<std::string, Value>> results;
     results.reserve(indexed->size());
     for (const auto& key : *indexed) {
+        auto shard_lock = shard_locks_.read(key);
         const auto record = index_.get(key);
         if (record.has_value()) {
             results.emplace_back(key, record->value);
@@ -1660,10 +1798,10 @@ ScanPage Storage::scan(const std::string& prefix,
     runtime_metrics_.increment(MetricCounter::kFullScanQueries);
     ScanPage page;
     page.records.reserve(limit + 1U);
-    for (const auto& [key, record] : index_.entries()) {
+    index_.for_each_sharded(shard_locks_, [&](const std::string& key, const Record& record) {
         if ((!prefix.empty() && key.compare(0U, prefix.size(), prefix) != 0) ||
             (after.has_value() && key <= *after)) {
-            continue;
+            return;
         }
         const auto position = std::lower_bound(
             page.records.begin(),
@@ -1676,7 +1814,7 @@ ScanPage Storage::scan(const std::string& prefix,
         if (page.records.size() > limit + 1U) {
             page.records.pop_back();
         }
-    }
+    });
     page.has_more = page.records.size() > limit;
     if (page.has_more) {
         page.records.pop_back();
@@ -1686,6 +1824,202 @@ ScanPage Storage::scan(const std::string& prefix,
     }
     timer.success();
     return page;
+}
+
+ScanPage Storage::query_compiled(const QueryInstruction& plan,
+                                 std::size_t plan_hash,
+                                 const std::string& prefix,
+                                 const std::optional<std::string>& after,
+                                 std::size_t limit) const {
+    MetricTimer timer(runtime_metrics_, LatencyKind::kQuery);
+    if (limit == 0U || limit > 1000U) {
+        throw InvalidConfigurationError("Query limit must be between 1 and 1000.");
+    }
+    if (prefix.find('\0') != std::string::npos || !is_valid_utf8(prefix)) {
+        throw InvalidKeyError("Query prefix must be valid UTF-8 and must not contain NUL.");
+    }
+    if (after.has_value()) {
+        validate_key(*after);
+    }
+    const auto compiled = PlanCache::instance().get_or_compile(
+        plan_hash, [&plan]() { return CompiledPlan(plan); });
+
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    ensure_usable();
+    runtime_metrics_.increment(MetricCounter::kFullScanQueries);
+
+    ScanPage page;
+    page.records.reserve(limit + 1U);
+    index_.for_each_sharded(shard_locks_, [&](const std::string& key, const Record& record) {
+        if ((!prefix.empty() && key.compare(0U, prefix.size(), prefix) != 0) ||
+            (after.has_value() && key <= *after)) {
+            return;
+        }
+        if (!compiled->evaluate(record.value)) {
+            return;
+        }
+        const auto position = std::lower_bound(
+            page.records.begin(),
+            page.records.end(),
+            key,
+            [](const auto& entry, const std::string& candidate) {
+                return entry.first < candidate;
+            });
+        page.records.insert(position, std::make_pair(key, record.value));
+        if (page.records.size() > limit + 1U) {
+            page.records.pop_back();
+        }
+    });
+    page.has_more = page.records.size() > limit;
+    if (page.has_more) {
+        page.records.pop_back();
+        if (!page.records.empty()) {
+            page.next_cursor = page.records.back().first;
+        }
+    }
+    timer.success();
+    return page;
+}
+
+std::optional<Value> Storage::aggregate(
+    const std::string& field,
+    const std::string& op,
+    const std::optional<QueryInstruction>& filter_plan,
+    std::size_t plan_hash) const {
+    MetricTimer timer(runtime_metrics_, LatencyKind::kQuery);
+    if (field.empty() || field.find('\0') != std::string::npos || !is_valid_utf8(field)) {
+        throw InvalidIndexDefinitionError("Aggregate field must be a non-empty valid UTF-8 string.");
+    }
+    if (op != "avg" && op != "sum" && op != "count" && op != "min" && op != "max") {
+        throw InvalidConfigurationError("Aggregate op must be one of: avg, sum, count, min, max.");
+    }
+
+    std::shared_ptr<CompiledPlan> compiled;
+    if (filter_plan.has_value()) {
+        compiled = PlanCache::instance().get_or_compile(
+            plan_hash, [&filter_plan]() { return CompiledPlan(*filter_plan); });
+    }
+
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    ensure_usable();
+
+    if (op != "count") {
+        bool can_use_index = !filter_plan.has_value();
+        std::optional<double> min_bound;
+        std::optional<double> max_bound;
+        bool inc_min = true;
+        bool inc_max = true;
+        if (filter_plan.has_value() && filter_plan->op == QueryOpCode::kRange &&
+            filter_plan->field == field) {
+            bool bounds_ok = true;
+            if (filter_plan->min_value.has_value()) {
+                min_bound = value_to_finite_double(*filter_plan->min_value);
+                if (!min_bound.has_value()) bounds_ok = false;
+            }
+            if (filter_plan->max_value.has_value()) {
+                max_bound = value_to_finite_double(*filter_plan->max_value);
+                if (!max_bound.has_value()) bounds_ok = false;
+            }
+            inc_min = filter_plan->include_min;
+            inc_max = filter_plan->include_max;
+            can_use_index = bounds_ok;
+        }
+        if (can_use_index) {
+            std::optional<SimdNumericStats> stats;
+            {
+                std::lock_guard<std::mutex> sec_lock(secondary_index_mutex_);
+                stats = secondary_indexes_.try_simd_aggregate(
+                    field, min_bound, max_bound, inc_min, inc_max);
+            }
+            if (stats.has_value()) {
+                runtime_metrics_.increment(MetricCounter::kIndexedQueries);
+                timer.success();
+                if (stats->count == 0U) {
+                    if (op == "sum") return Value(0.0);
+                    return std::nullopt;
+                }
+                if (op == "sum") return Value(stats->sum);
+                if (op == "avg") return Value(stats->avg);
+                if (op == "min") return Value(stats->min);
+                return Value(stats->max);
+            }
+        }
+    }
+
+    runtime_metrics_.increment(MetricCounter::kFullScanQueries);
+    if (op == "count") {
+        std::uint64_t count = 0;
+        index_.for_each_sharded(shard_locks_, [&](const std::string& key, const Record& record) {
+            (void)key;
+            if (compiled && !compiled->evaluate(record.value)) {
+                return;
+            }
+            const auto val = extract_record_field(record.value, field);
+            if (val.has_value() && !val->is_null()) {
+                ++count;
+            }
+        });
+        timer.success();
+        return Value(count);
+    }
+
+    std::vector<double> numeric_values;
+    numeric_values.reserve(index_.size());
+    index_.for_each_sharded(shard_locks_, [&](const std::string& key, const Record& record) {
+        (void)key;
+        if (compiled && !compiled->evaluate(record.value)) {
+            return;
+        }
+        const auto val = extract_record_field(record.value, field);
+        if (!val.has_value()) {
+            return;
+        }
+        const auto num = value_to_finite_double(*val);
+        if (num.has_value()) {
+            numeric_values.push_back(*num);
+        }
+    });
+    const auto stats = simd_aggregate(numeric_values.data(), numeric_values.size());
+    timer.success();
+    if (stats.count == 0U) {
+        if (op == "sum") {
+            return Value(0.0);
+        }
+        return std::nullopt;
+    }
+    if (op == "sum") return Value(stats.sum);
+    if (op == "avg") return Value(stats.avg);
+    if (op == "min") return Value(stats.min);
+    return Value(stats.max);
+}
+
+std::optional<Value> Storage::extract(const std::string& key,
+                                      const std::string& path,
+                                      const std::string& col) const {
+    MetricTimer timer(runtime_metrics_, LatencyKind::kRead);
+    validate_key(key);
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    auto shard_lock = shard_locks_.read(key);
+    ensure_usable();
+    const auto existing = index_.get(key);
+    runtime_metrics_.increment(MetricCounter::kReads);
+    if (!existing.has_value()) {
+        timer.success();
+        return std::nullopt;
+    }
+    if (col.empty()) {
+        auto out = extract_json_path(existing->value, path);
+        timer.success();
+        return out;
+    }
+    const auto col_val = extract_record_field(existing->value, col);
+    if (!col_val.has_value()) {
+        timer.success();
+        return std::nullopt;
+    }
+    auto out = extract_json_path(*col_val, path);
+    timer.success();
+    return out;
 }
 
 }  // namespace kor
