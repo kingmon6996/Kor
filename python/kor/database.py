@@ -36,6 +36,12 @@ from .query import (
     ModelT,
     compile_filter,
     extract_json_path,
+    kor_column_names,
+    kor_inferred_indexes,
+    model_from_columns,
+    model_from_dict,
+    model_to_columns,
+    model_to_dict,
     parse_column_index,
 )
 
@@ -989,6 +995,160 @@ class Database:
         if not isinstance(model, model_type):
             raise TypeError("KorModel.from_dict() must return an instance of model_type.")
         return model
+
+    def _decode_loaded_record(
+        self,
+        raw: Any,
+        model_type: type[ModelT],
+        *,
+        validate: bool | None = None,
+    ) -> ModelT:
+        if isinstance(raw, (list, tuple)):
+            return model_from_columns(model_type, raw, validate=validate)
+        if isinstance(raw, dict):
+            return model_from_dict(model_type, raw, validate=validate)
+        raise TypeError("Stored value cannot be decoded into model_type.")
+
+    def save(
+        self,
+        model: Any,
+        key: str,
+        *,
+        overwrite: bool = True,
+        validate: bool | None = None,
+    ) -> None:
+        """Persist a KorModel or Pydantic model to dict storage or fixed column slots."""
+        if not isinstance(key, str):
+            raise TypeError("key must be a string.")
+        if self._storage is None:
+            self.start()
+
+        if self._number_of_values is not None:
+            row = model_to_columns(
+                model,
+                expected_columns=self._number_of_values,
+                validate=validate,
+            )
+            if self._storage is self:
+                self.set(key, row, overwrite=overwrite)
+            else:
+                if not overwrite and self._storage.exists(key):
+                    raise DuplicateKeyError(f"Key {key!r} already exists. Use overwrite=True to replace it.")
+                self.set(key, row)
+            return
+
+        document = model_to_dict(model, validate=validate)
+        if not overwrite and self.contains(key):
+            raise DuplicateKeyError(f"Key {key!r} already exists. Use overwrite=True to replace it.")
+        self.set(key, document)
+
+    def load(
+        self,
+        key: str,
+        model_type: type[ModelT],
+        *,
+        validate: bool | None = None,
+    ) -> ModelT | None:
+        """Load and decode a single saved model instance, returning None if absent."""
+        if not isinstance(key, str):
+            raise TypeError("key must be a string.")
+        if not isinstance(model_type, type):
+            raise TypeError("model_type must be a class.")
+        if self._storage is None:
+            self.start()
+
+        if not self.contains(key):
+            return None
+        raw = self.get(key)
+        if raw is None:
+            return None
+        return self._decode_loaded_record(raw, model_type, validate=validate)
+
+    def load_all(
+        self,
+        model_type: type[ModelT],
+        *,
+        prefix: str = "",
+        after: str | None = None,
+        limit: int | None = 1000,
+        with_keys: bool = False,
+        validate: bool | None = None,
+    ) -> list[Any]:
+        """Scan records matching ``prefix`` and decode each into ``model_type``."""
+        if not isinstance(model_type, type):
+            raise TypeError("model_type must be a class.")
+        if not isinstance(prefix, str):
+            raise TypeError("prefix must be a string.")
+        if after is not None and not isinstance(after, str):
+            raise TypeError("after must be a string or None.")
+        if limit is not None and (not isinstance(limit, int) or isinstance(limit, bool) or limit < 1):
+            raise InvalidConfigurationError("limit must be a positive integer or None.")
+        if self._storage is None:
+            self.start()
+
+        results: list[Any] = []
+        cursor = after
+        while True:
+            remaining = 1000 if limit is None else min(1000, limit - len(results))
+            if remaining <= 0:
+                break
+            page = self.scan(prefix, after=cursor, limit=remaining)
+            records = page["records"]
+            if not records:
+                break
+            for key, raw in records:
+                cursor = key
+                decoded = self._decode_loaded_record(raw, model_type, validate=validate)
+                results.append((key, decoded) if with_keys else decoded)
+                if limit is not None and len(results) >= limit:
+                    break
+            if (limit is not None and len(results) >= limit) or not page["has_more"]:
+                break
+        return results
+
+    def create_model_indexes(
+        self,
+        model_type: type[Any],
+        *,
+        unique_fields: Any = (),
+        exclude: Any = (),
+    ) -> list[str]:
+        """Create secondary indexes inferred from model field annotations (idempotent)."""
+        if isinstance(unique_fields, (str, bytes, bytearray)):
+            raise TypeError("unique_fields must be an iterable of field names, not a string.")
+        if isinstance(exclude, (str, bytes, bytearray)):
+            raise TypeError("exclude must be an iterable of field names, not a string.")
+        if self._storage is None:
+            self.start()
+
+        specs = kor_inferred_indexes(
+            model_type,
+            columns_mode=(self._number_of_values is not None),
+            unique_fields=unique_fields,
+            exclude=exclude,
+        )
+
+        existing_names: set[str] = set()
+        existing_targets: set[tuple[str, str]] = set()
+        for info in self.list_indexes():
+            if isinstance(info, dict):
+                existing_names.add(info["name"])
+                existing_targets.add((info.get("field") or info.get("col", ""), info["index_type"]))
+            else:
+                existing_names.add(info.name)
+                existing_targets.add((info.field, info.index_type))
+
+        created: list[str] = []
+        for name, target_field, index_type, unique in specs:
+            if name in existing_names or (target_field, index_type) in existing_targets:
+                continue
+            self.create_index(name, target_field, index_type, unique=unique)
+            existing_names.add(name)
+            existing_targets.add((target_field, index_type))
+            created.append(name)
+        return created
+
+    ensure_indexes = create_model_indexes
 
     def query(
         self,
@@ -2447,6 +2607,12 @@ class RomDatabase(Database):
                 "unique": bool(unique),
             }
 
+    def list_indexes(self) -> list[dict[str, Any]]:
+        if self._closed:
+            raise StorageClosedError("Database is closed.")
+        with self._lock:
+            return [dict(self._indexes[name]) for name in sorted(self._indexes)]
+
     def find(self, field: str, value: Any) -> list[tuple[str, Any]]:
         if self._closed:
             raise StorageClosedError("Database is closed.")
@@ -2484,6 +2650,65 @@ class RomDatabase(Database):
                         continue
                 if type(actual) is type(value) and actual == value:
                     matches.append((key, list(row) if isinstance(row, list) else row))
+            matches.sort(key=lambda item: item[0])
+            return matches
+
+    def find_range(
+        self,
+        field: str,
+        minimum: Any = None,
+        maximum: Any = None,
+        *,
+        include_minimum: bool = True,
+        include_maximum: bool = True,
+    ) -> list[tuple[str, Any]]:
+        if self._closed:
+            raise StorageClosedError("Database is closed.")
+        with self._lock:
+            idx_meta = self._indexes.get(field)
+            if idx_meta is None:
+                for entry in self._indexes.values():
+                    if entry.get("field") == field:
+                        idx_meta = entry
+                        break
+            matches: list[tuple[str, Any]] = []
+            for key, row in self._store.items():
+                if self._tombstones and key in self._tombstones:
+                    continue
+                if idx_meta is not None and idx_meta.get("json_path"):
+                    col_name = idx_meta.get("col") or ""
+                    target = row
+                    if col_name:
+                        col_idx = parse_column_index(col_name)
+                        if col_idx is not None and isinstance(row, (list, tuple)) and col_idx < len(row):
+                            target = row[col_idx]
+                        elif isinstance(row, dict) and col_name in row:
+                            target = row[col_name]
+                        else:
+                            continue
+                    actual = extract_json_path(target, idx_meta["json_path"])
+                else:
+                    col_name = idx_meta["col"] if idx_meta is not None else field
+                    col_idx = parse_column_index(col_name)
+                    if col_idx is not None and isinstance(row, (list, tuple)) and col_idx < len(row):
+                        actual = row[col_idx]
+                    elif isinstance(row, dict) and col_name in row:
+                        actual = row[col_name]
+                    else:
+                        continue
+                if actual is None or isinstance(actual, bool) or not isinstance(actual, (int, float)):
+                    continue
+                if minimum is not None:
+                    if include_minimum and actual < minimum:
+                        continue
+                    if not include_minimum and actual <= minimum:
+                        continue
+                if maximum is not None:
+                    if include_maximum and actual > maximum:
+                        continue
+                    if not include_maximum and actual >= maximum:
+                        continue
+                matches.append((key, list(row) if isinstance(row, list) else row))
             matches.sort(key=lambda item: item[0])
             return matches
 

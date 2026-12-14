@@ -156,6 +156,8 @@ from .query import (
     Range,
     compile_filter,
     extract_json_path,
+    kor_column_names,
+    kor_inferred_indexes,
 )
 from .memory import (
     InsufficientSystemMemoryError,
@@ -225,6 +227,8 @@ __all__ = [
     "PlanCache",
     "compile_filter",
     "extract_json_path",
+    "kor_column_names",
+    "kor_inferred_indexes",
     "InsufficientSystemMemoryError",
     "MemoryUsageWarning",
     "available_memory_bytes",

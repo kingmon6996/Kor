@@ -439,4 +439,4 @@ You may obtain a copy of the License at
 
 ---
 
-<p align="center"><sub>Kor v0.1.0 · Built with C++20 + pybind11 · Made by <a href="https://github.com/kingmon6996">Pravanjan Roy</a></sub></p>
+<p align="center"><sub>Kor v0.2.0 · Built with C++20 + pybind11 · Made by <a href="https://github.com/kingmon6996">Pravanjan Roy</a></sub></p>

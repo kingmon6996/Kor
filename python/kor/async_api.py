@@ -387,6 +387,69 @@ class AsyncDatabase:
             lane="read",
         )
 
+    async def save(
+        self,
+        model: Any,
+        key: str,
+        *,
+        overwrite: bool = True,
+        validate: bool | None = None,
+    ) -> None:
+        await self._write_concurrent(
+            lambda: self._database.save(model, key, overwrite=overwrite, validate=validate)
+        )
+
+    async def load(
+        self,
+        key: str,
+        model_type: type[ModelT],
+        *,
+        validate: bool | None = None,
+    ) -> ModelT | None:
+        return await self._dispatch(
+            lambda: self._database.load(key, model_type, validate=validate),
+            lane="read",
+        )
+
+    async def load_all(
+        self,
+        model_type: type[ModelT],
+        *,
+        prefix: str = "",
+        after: str | None = None,
+        limit: int | None = 1000,
+        with_keys: bool = False,
+        validate: bool | None = None,
+    ) -> list[Any]:
+        return await self._dispatch(
+            lambda: self._database.load_all(
+                model_type,
+                prefix=prefix,
+                after=after,
+                limit=limit,
+                with_keys=with_keys,
+                validate=validate,
+            ),
+            lane="read",
+        )
+
+    async def create_model_indexes(
+        self,
+        model_type: type[Any],
+        *,
+        unique_fields: Any = (),
+        exclude: Any = (),
+    ) -> list[str]:
+        return await self._write(
+            lambda: self._database.create_model_indexes(
+                model_type,
+                unique_fields=unique_fields,
+                exclude=exclude,
+            )
+        )
+
+    ensure_indexes = create_model_indexes
+
     async def query(
         self,
         filter: Filter,
