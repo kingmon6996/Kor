@@ -222,7 +222,7 @@ def test_async_model_save_load_load_all_and_indexes(tmp_path):
     asyncio.run(scenario())
 
 
-def test_soft_pydantic_validation_and_no_pydantic_fallback(tmp_path, monkeypatch):
+def test_soft_pydantic_validation(tmp_path):
     pydantic = pytest.importorskip("pydantic")
 
     class Account(pydantic.BaseModel):
@@ -254,6 +254,8 @@ def test_soft_pydantic_validation_and_no_pydantic_fallback(tmp_path, monkeypatch
     assert db.load("item:1", LocalItem) == LocalItem("book", 4)
     db.close()
 
+
+def test_kormodel_without_pydantic(tmp_path, monkeypatch):
     # Simulate environment without pydantic installed.
     monkeypatch.setitem(sys.modules, "pydantic", None)
     db_no_pyd = Database(path=tmp_path / "no_pyd", name="no-pyd", max_memory=16)

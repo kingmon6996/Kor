@@ -243,6 +243,16 @@ class AsyncDatabase:
         on_submitted: Callable[[concurrent.futures.Future[Any]], None] | None = None,
     ) -> _Result:
         self._ensure_open()
+        if lane == "read":
+            with self._state_lock:
+                committing = [
+                    tx
+                    for tx in self._transactions
+                    if tx._state in {"committing", "commit_cancelled"}
+                    and not tx._commit_settled.is_set()
+                ]
+            for tx in committing:
+                await tx._commit_settled.wait()
         capacity_sem = self._read_capacity if lane == "read" else self._write_capacity
         await capacity_sem.acquire()
         try:
@@ -770,6 +780,7 @@ class AsyncTransaction:
         self._native: _kor.Transaction | None = None
         self._state = "starting"
         self._operation_lock = asyncio.Lock()
+        self._commit_settled = asyncio.Event()
 
     async def _start(self) -> None:
         worker_future: concurrent.futures.Future[Any] | None = None
@@ -856,13 +867,25 @@ class AsyncTransaction:
         async with self._operation_lock:
             transaction = self._ensure_active()
             self._state = "committing"
+            self._commit_settled.clear()
+            worker_future: concurrent.futures.Future[Any] | None = None
+
+            def submitted(future: concurrent.futures.Future[Any]) -> None:
+                nonlocal worker_future
+                worker_future = future
+
             try:
                 await self._database._dispatch(
                     transaction.commit,
                     on_complete=self._complete_commit,
+                    on_submitted=submitted,
                 )
             except asyncio.CancelledError:
-                if self._state == "committing":
+                if worker_future is None:
+                    self._state = "failed"
+                    self._commit_settled.set()
+                    self._database._finish_transaction(self)
+                elif self._state == "committing":
                     self._state = "commit_cancelled"
                 raise
             except Exception as error:
@@ -881,18 +904,22 @@ class AsyncTransaction:
 
     def _complete_commit_error(self, error: Exception) -> None:
         if self._state in {"committed", "failed", "unknown"}:
+            self._commit_settled.set()
             return
         if isinstance(error, (PersistenceError, TransactionCommitError)):
             self._state = "unknown"
             self._database._mark_outcome_unknown()
         else:
             self._state = "failed"
+        self._commit_settled.set()
         self._database._finish_transaction(self)
 
     def _complete_committed(self) -> None:
         if self._state == "committed":
+            self._commit_settled.set()
             return
         self._state = "committed"
+        self._commit_settled.set()
         self._database._finish_transaction(self)
 
     async def rollback(self) -> None:
